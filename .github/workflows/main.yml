@@ -1,0 +1,182 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack project
+        run: |
+          mkdir work
+          unzip -q "$(ls *.zip | head -n 1)" -d work
+          test -f work/LAST_ONE/Cargo.toml
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build Rust server for Android
+        working-directory: work/LAST_ONE
+        run: |
+          rustup target add aarch64-linux-android armv7-linux-androideabi
+          BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$BIN/aarch64-linux-android24-clang"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$BIN/armv7a-linux-androideabi24-clang"
+          cargo build --release --target aarch64-linux-android
+          cargo build --release --target armv7-linux-androideabi
+
+      - name: Create Android project
+        run: |
+          APP=android/app/src/main
+          mkdir -p $APP/java/com/lastone/game $APP/res/drawable $APP/assets $APP/jniLibs/arm64-v8a $APP/jniLibs/armeabi-v7a
+          cp -r work/LAST_ONE/public $APP/assets/public
+          cp work/LAST_ONE/public/art/logo.png $APP/res/drawable/icon.png
+          cp work/LAST_ONE/target/aarch64-linux-android/release/last-one $APP/jniLibs/arm64-v8a/liblastone.so
+          cp work/LAST_ONE/target/armv7-linux-androideabi/release/last-one $APP/jniLibs/armeabi-v7a/liblastone.so
+
+          cat > android/settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+
+          cat > android/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' apply false }
+          EOF
+
+          cat > android/app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.lastone.game'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.lastone.game'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              packaging { jniLibs { useLegacyPackaging true } }
+          }
+          EOF
+
+          cat > $APP/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <application android:label="LAST ONE" android:icon="@drawable/icon"
+                  android:usesCleartextTraffic="true" android:extractNativeLibs="true">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:screenOrientation="fullUser"
+                      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+                      android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > $APP/java/com/lastone/game/MainActivity.java <<'EOF'
+          package com.lastone.game;
+
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import java.io.*;
+          import java.net.InetSocketAddress;
+          import java.net.Socket;
+
+          public class MainActivity extends Activity {
+              private static final int PORT = 38417;
+              private Process server;
+              private WebView web;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  web = new WebView(this);
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setCacheMode(WebSettings.LOAD_NO_CACHE);
+                  web.setWebViewClient(new WebViewClient());
+                  web.setWebChromeClient(new WebChromeClient());
+                  setContentView(web);
+                  new Thread(this::startServer).start();
+              }
+
+              private void startServer() {
+                  try {
+                      copy("public");
+                      ProcessBuilder pb = new ProcessBuilder(
+                          getApplicationInfo().nativeLibraryDir + "/liblastone.so");
+                      pb.directory(getFilesDir());
+                      pb.environment().put("LAST_ONE_ADDR", "127.0.0.1:" + PORT);
+                      pb.redirectErrorStream(true);
+                      pb.redirectOutput(new File(getFilesDir(), "server.log"));
+                      server = pb.start();
+                      for (int i = 0; i < 100; i++) {
+                          try (Socket socket = new Socket()) {
+                              socket.connect(new InetSocketAddress("127.0.0.1", PORT), 200);
+                              break;
+                          } catch (IOException e) {
+                              Thread.sleep(100);
+                          }
+                      }
+                      runOnUiThread(() -> web.loadUrl("http://127.0.0.1:" + PORT + "/"));
+                  } catch (Exception e) {
+                      runOnUiThread(() -> web.loadData("Error: " + e, "text/plain", "utf-8"));
+                  }
+              }
+
+              private void copy(String path) throws IOException {
+                  String[] children = getAssets().list(path);
+                  File target = new File(getFilesDir(), path);
+                  if (children != null && children.length > 0) {
+                      target.mkdirs();
+                      for (String child : children) copy(path + "/" + child);
+                      return;
+                  }
+                  try (InputStream in = getAssets().open(path);
+                       OutputStream out = new FileOutputStream(target)) {
+                      byte[] buffer = new byte[65536];
+                      int n;
+                      while ((n = in.read(buffer)) > 0) out.write(buffer, 0, n);
+                  }
+              }
+
+              @Override protected void onPause() { super.onPause(); web.onPause(); }
+              @Override protected void onResume() { super.onResume(); web.onResume(); }
+
+              @Override
+              protected void onDestroy() {
+                  if (server != null) server.destroy();
+                  web.destroy();
+                  super.onDestroy();
+              }
+          }
+          EOF
+
+      - name: Build APK
+        working-directory: android
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LAST_ONE-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
